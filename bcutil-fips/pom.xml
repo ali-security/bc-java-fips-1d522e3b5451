@@ -45,6 +45,7 @@
 
     <properties>
         <packages>org.bouncycastle.asn1.{bsi|cmc|cmp|cms|crmf|dvcs|eac|esf|ess|est|icao|isismtt|its|smime|tsp}.*</packages>
+        <bcfips-version>2.1.0</bcfips-version>
     </properties>
     <build>
         <plugins>
@@ -61,6 +62,7 @@
                         <Extension-Name>org.bouncycastle.bcfips.util</Extension-Name>
                         <Application-Name>Bouncy Castle FIPS Utility API</Application-Name>
                         <Automatic-Module-Name>org.bouncycastle.fips.util</Automatic-Module-Name>
+                        <_removeheaders>Bundle-Description,Bundle-License,Include-Resource,Private-Package</_removeheaders>
                         <Export-Package>
                             ${packages},
                             org.bouncycastle.oer.*

@@ -1,0 +1,232 @@
+# Seal build for org.bouncycastle:bcutil-fips (sergioag/bc-java-fips mirror).
+# Upstream has no GitHub Actions CI and ships no test suite; this workflow builds the
+# bcutil-fips module exactly as the mirror's README describes (`mvn package` with JDK 1.8
+# and 9 toolchains) and runs bc-java's util test suite (ported into bcutil-fips/src/test)
+# the way bc-java's Gradle build runs it: every AllTest* class, on JDK 8.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Comma-separated test class names (simple or fully qualified); empty runs every AllTest* class"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_VERSION: 3.9.11
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8 and 9 (compiler toolchains)
+        id: toolchain-jdks
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: |
+            9
+            8
+          cache: maven
+
+      - name: Set up JDK 17 (Maven runtime; the release jar was created by 17.0.16)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17.0.16
+          cache: maven
+
+      - name: Cache Maven distribution
+        id: maven-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/seal-maven
+          key: maven-dist-${{ runner.os }}-${{ env.MAVEN_VERSION }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        run: |
+          if [ ! -x ~/seal-maven/bin/mvn ]; then
+            curl -sSfL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" -o /tmp/maven.tgz
+            mkdir -p ~/seal-maven
+            tar xzf /tmp/maven.tgz -C ~/seal-maven --strip-components=1
+          fi
+          echo "$HOME/seal-maven/bin" >> "$GITHUB_PATH"
+
+      - name: Register JDK toolchains
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/toolchains.xml <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <toolchains>
+            <toolchain>
+              <type>jdk</type>
+              <provides><version>1.8</version><vendor>zulu</vendor></provides>
+              <configuration><jdkHome>${JAVA_HOME_8_X64}</jdkHome></configuration>
+            </toolchain>
+            <toolchain>
+              <type>jdk</type>
+              <provides><version>9</version><vendor>zulu</vendor></provides>
+              <configuration><jdkHome>${JAVA_HOME_9_X64}</jdkHome></configuration>
+            </toolchain>
+          </toolchains>
+          EOF
+          cat ~/.m2/toolchains.xml
+          "${JAVA_HOME_8_X64}/bin/java" -version
+          "${JAVA_HOME_9_X64}/bin/java" -version
+
+      - name: Build bcutil-fips
+        run: |
+          mvn -v
+          # The module pom declares no test dependencies, so its tests are compiled and
+          # run by the "Test" step below rather than by surefire.
+          mvn -B -ntp -pl bcutil-fips package -Dmaven.test.skip=true
+          mvn -B -ntp -q -pl bcutil-fips dependency:build-classpath -Dmdep.outputFile="$RUNNER_TEMP/deps.cp"
+          echo "Resolved compile classpath:"; cat "$RUNNER_TEMP/deps.cp"; echo
+          ls -l bcutil-fips/target/*.jar
+
+      - name: Test (bc-java util suite, JDK 8)
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          JDK8="${JAVA_HOME_8_X64}"
+          LIB="$RUNNER_TEMP/testlib"; mkdir -p "$LIB"
+          curl -sSfL -o "$LIB/junit-4.13.2.jar" https://repo1.maven.org/maven2/junit/junit/4.13.2/junit-4.13.2.jar
+          curl -sSfL -o "$LIB/hamcrest-core-1.3.jar" https://repo1.maven.org/maven2/org/hamcrest/hamcrest-core/1.3/hamcrest-core-1.3.jar
+          JAR=$(ls bcutil-fips/target/bcutil-fips-*.jar | head -1)
+          CP="$JAR:$(cat "$RUNNER_TEMP/deps.cp"):$LIB/junit-4.13.2.jar:$LIB/hamcrest-core-1.3.jar"
+          OUT="$RUNNER_TEMP/test-classes"; rm -rf "$OUT"; mkdir -p "$OUT"
+          find bcutil-fips/src/test/java -name '*.java' > "$RUNNER_TEMP/test-sources.txt"
+          "$JDK8/bin/javac" -nowarn -encoding UTF-8 -source 1.8 -target 1.8 -d "$OUT" -cp "$CP" @"$RUNNER_TEMP/test-sources.txt"
+          cp -r bcutil-fips/src/test/resources/. "$OUT/"
+
+          RUNNER="$RUNNER_TEMP/runner"; mkdir -p "$RUNNER"
+          cat > "$RUNNER/SealTestRunner.java" <<'JAVA'
+          import java.io.File;
+          import java.lang.reflect.Method;
+          import java.lang.reflect.Modifier;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.List;
+          import org.junit.runner.Description;
+          import org.junit.runner.JUnitCore;
+          import org.junit.runner.Request;
+          import org.junit.runner.Result;
+          import org.junit.runner.notification.Failure;
+          import org.junit.runner.notification.RunListener;
+
+          public class SealTestRunner
+          {
+              static int run, passed, failed, skipped;
+              static final List<String> failures = new ArrayList<String>();
+              static final List<String> skips = new ArrayList<String>();
+
+              public static void main(String[] args) throws Exception
+              {
+                  File root = new File(args[0]);
+                  String filter = args.length > 1 ? args[1].trim() : "";
+                  List<String> all = new ArrayList<String>();
+                  collect(root, root, all);
+                  Collections.sort(all);
+                  List<String> selected = new ArrayList<String>();
+                  if (filter.isEmpty())
+                  {
+                      // bc-java's build runs `test { filter { includeTestsMatching "AllTest*" } }`
+                      for (String c : all)
+                      {
+                          if (simple(c).startsWith("AllTest")) selected.add(c);
+                      }
+                  }
+                  else
+                  {
+                      for (String f : filter.split("[,\\s]+"))
+                      {
+                          if (f.isEmpty()) continue;
+                          boolean hit = false;
+                          for (String c : all)
+                          {
+                              if (c.equals(f) || simple(c).equals(f)) { if (!selected.contains(c)) selected.add(c); hit = true; }
+                          }
+                          if (!hit) { System.out.println("FAIL " + f + ": no compiled test class matches the filter"); run++; failed++; failures.add(f + ": no matching class"); }
+                      }
+                  }
+                  System.out.println("Running " + selected.size() + " test class(es): " + selected);
+                  for (String c : selected) runClass(Class.forName(c));
+                  System.out.println();
+                  System.out.println("==================== bcutil-fips test summary ====================");
+                  for (String s : skips) System.out.println("SKIPPED " + s);
+                  for (String s : failures) System.out.println("FAILED  " + s);
+                  System.out.println("Tests run: " + run + ", Passed: " + passed + ", Failed: " + failed + ", Skipped: " + skipped);
+                  System.exit(failed == 0 && run > 0 ? 0 : 1);
+              }
+
+              static String simple(String c) { return c.substring(c.lastIndexOf('.') + 1); }
+
+              static void collect(File root, File dir, List<String> out)
+              {
+                  File[] fs = dir.listFiles();
+                  if (fs == null) return;
+                  for (File f : fs)
+                  {
+                      if (f.isDirectory()) { collect(root, f, out); continue; }
+                      String n = f.getName();
+                      if (!n.endsWith(".class") || n.contains("$")) continue;
+                      String rel = root.toURI().relativize(f.toURI()).getPath();
+                      out.add(rel.substring(0, rel.length() - 6).replace('/', '.'));
+                  }
+              }
+
+              static boolean isJUnit(Class<?> k)
+              {
+                  if (junit.framework.Test.class.isAssignableFrom(k)) return true;
+                  try { Method m = k.getMethod("suite"); if (Modifier.isStatic(m.getModifiers())) return true; } catch (NoSuchMethodException e) { }
+                  for (Method m : k.getMethods()) if (m.isAnnotationPresent(org.junit.Test.class)) return true;
+                  return false;
+              }
+
+              static void runClass(Class<?> k) throws Exception
+              {
+                  System.out.println("---- " + k.getName());
+                  if (isJUnit(k))
+                  {
+                      JUnitCore core = new JUnitCore();
+                      core.addListener(new RunListener()
+                      {
+                          boolean bad;
+                          public void testStarted(Description d) { bad = false; }
+                          public void testFailure(Failure f) { bad = true; failures.add(f.getDescription().getDisplayName() + ": " + f.getMessage()); System.out.println("FAIL " + f.getDescription().getDisplayName() + ": " + f.getMessage()); System.out.println(f.getTrace()); }
+                          public void testFinished(Description d) { run++; if (bad) failed++; else { passed++; System.out.println("PASS " + d.getDisplayName()); } }
+                          public void testIgnored(Description d) { skipped++; String why = d.getAnnotation(org.junit.Ignore.class) != null ? d.getAnnotation(org.junit.Ignore.class).value() : ""; skips.add(d.getDisplayName() + ": @Ignore " + why); System.out.println("SKIP " + d.getDisplayName() + ": @Ignore " + why); }
+                      });
+                      Result r = core.run(Request.aClass(k));
+                      System.out.println("     " + k.getName() + ": " + r.getRunCount() + " run, " + r.getFailureCount() + " failed, " + r.getIgnoreCount() + " ignored, " + r.getRunTime() + " ms");
+                  }
+                  else if (org.bouncycastle.util.test.Test.class.isAssignableFrom(k))
+                  {
+                      org.bouncycastle.util.test.Test t = (org.bouncycastle.util.test.Test)k.newInstance();
+                      org.bouncycastle.util.test.TestResult r = t.perform();
+                      run++;
+                      if (r.isSuccessful()) { passed++; System.out.println("PASS " + k.getName() + ": " + r); }
+                      else { failed++; failures.add(k.getName() + ": " + r); System.out.println("FAIL " + k.getName() + ": " + r); if (r.getException() != null) r.getException().printStackTrace(System.out); }
+                  }
+                  else
+                  {
+                      run++; failed++; failures.add(k.getName() + ": not a runnable test class");
+                      System.out.println("FAIL " + k.getName() + ": not a JUnit or SimpleTest class");
+                  }
+              }
+          }
+          JAVA
+          "$JDK8/bin/javac" -nowarn -d "$RUNNER" -cp "$OUT:$CP" "$RUNNER/SealTestRunner.java"
+          "$JDK8/bin/java" -version
+          "$JDK8/bin/java" -Xmx1536m -cp "$RUNNER:$OUT:$CP" SealTestRunner "$OUT" "$TEST_FILTER"
+
+      - name: Upload bcutil-fips jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: bcutil-fips-jar
+          path: bcutil-fips/target/bcutil-fips-*.jar
+          if-no-files-found: error
